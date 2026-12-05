@@ -126,6 +126,10 @@ namespace LiteEntitySystem
         private readonly Queue<ServerStateData> _statesPool = new(MaxSavedStateDiff);
         private readonly Dictionary<ushort, ServerStateData> _receivedStates = new();
         private readonly SequenceBinaryHeap<ServerStateData> _readyStates = new(MaxSavedStateDiff);
+        private readonly List<ServerStateData> _catchUpPending = new();
+        private DateTime _catchUpLoggedAt;
+        private bool _catchUpMissed;
+        private const int CatchUpKeepReady = 2;
         private readonly Queue<PredictableEntityLogic> _tempLocalEntities = new ();
         private readonly byte[] _sendBuffer = new byte[NetConstants.MaxPacketSize];
         private readonly byte[] _zeroFieldBuffer = new byte[StateSerializer.MaxStateSize];
@@ -745,10 +749,89 @@ namespace LiteEntitySystem
         }
 
         /// <summary>
+        /// A hitch queues every server snapshot. Apply the extras in order here.
+        /// Prediction replay stays on the single blend into the newest one.
+        /// </summary>
+        private void CatchUpQueuedStates()
+        {
+            try
+            {
+                if (_readyStates.Count <= CatchUpKeepReady)
+                    return;
+
+                int count = _readyStates.Count;
+                _catchUpPending.Clear();
+                for (int i = 0; i < count; i++)
+                    _catchUpPending.Add(_readyStates.ExtractMin());
+
+                int applied = 0;
+                if (_stateB != null)
+                {
+                    CommitCaughtUpState(_stateB, false);
+                    applied++;
+                }
+
+                int last = _catchUpPending.Count - 1;
+                for (int i = 0; i < last; i++)
+                {
+                    ServerStateData state = _catchUpPending[i];
+                    if (state == null)
+                        continue;
+                    CommitCaughtUpState(state, true);
+                    applied++;
+                }
+
+                ServerStateData newest = last >= 0 ? _catchUpPending[last] : null;
+                if (newest != null)
+                {
+                    newest.Preload(EntitiesDict);
+                    _stateB = newest;
+                }
+
+                float step = DeltaTimeF > 0f ? DeltaTimeF : 1f / 30f;
+                _remoteInterpolationTotalTime = step;
+                _remoteInterpolationTimer = 0f;
+                _remoteLerpFactor = 0f;
+
+                if (applied > 0 && (DateTime.UtcNow - _catchUpLoggedAt).TotalSeconds > 2d)
+                {
+                    _catchUpLoggedAt = DateTime.UtcNow;
+                    //Logger.Log($"state catch-up applied {applied}");
+                }
+            }
+            catch (Exception e)
+            {
+                if (_catchUpMissed)
+                    return;
+                _catchUpMissed = true;
+                Logger.LogWarning("state catch-up " + e.GetBaseException().Message);
+            }
+        }
+
+        private void CommitCaughtUpState(ServerStateData state, bool preload)
+        {
+            if (preload)
+                state.Preload(EntitiesDict);
+            ServerStateData prev = _stateA;
+            ushort prevTick = prev != null ? prev.Tick : (ushort)0;
+            if (prev != null && !ReferenceEquals(prev, state))
+                _statesPool.Enqueue(prev);
+            _stateA = state;
+            _stateB = null;
+            ServerTick = state.Tick;
+            _changedEntities.Clear();
+            state.ExecuteRpcs(prevTick, RPCExecuteMode.OnNextState);
+            ReadDiff();
+            ExecuteSyncCalls(state);
+        }
+
+        /// <summary>
         /// Update method, call this every frame
         /// </summary>
         public override void Update()
         {
+            CatchUpQueuedStates();
+
             //skip update until receive first sync and tickrate
             if (Tickrate == 0)
                 return;
@@ -935,7 +1018,7 @@ namespace LiteEntitySystem
                 entity = AddEntity<InternalEntity>(new EntityParams(entityId, entityDataHeader, this, classData.AllocateDataCache()));
             }
             
-            ApplyEntityDelta(entity, rawData, readerPosition + StateSerializer.HeaderSize, true, true, firstSync);
+            ApplyEntityDelta(entity, rawData, readerPosition + StateSerializer.HeaderSize, true, true, firstSync, readerPosition + byteCount);
         }
         
         private void ExecuteSyncCalls(ServerStateData stateData)
@@ -989,7 +1072,7 @@ namespace LiteEntitySystem
             }
 
             if(bytesCount > 0)
-                ApplyEntityDelta(entity, rawData, readerPosition, false, writeInterpolationData, false);
+                ApplyEntityDelta(entity, rawData, readerPosition, false, writeInterpolationData, false, readerPosition + bytesCount);
 
             //add owned entities to rollback queue
             if(!entity.IsConstructed && entity.InternalOwnerId.Value == InternalPlayerId)
@@ -1006,12 +1089,34 @@ namespace LiteEntitySystem
         private unsafe void ReadDiff()
         {
             int readerPosition = _stateA.DataOffset;
+            int dataEnd = _stateA.DataOffset + _stateA.DataSize;
+            if (_stateA.Data == null || dataEnd > _stateA.Data.Length)
+            {
+                Logger.LogError($"[CEM] Diff buffer bounds invalid. offset={_stateA.DataOffset} size={_stateA.DataSize} length={_stateA.Data?.Length ?? -1}");
+                return;
+            }
             fixed (byte* rawData = _stateA.Data)
             {
-                while (readerPosition < _stateA.DataOffset + _stateA.DataSize)
+                while (readerPosition < dataEnd)
                 {
+                    // Corrupt/truncated snapshots used to walk past the buffer here and hard-crash in unsafe code.
+                    if (readerPosition + StateSerializer.DiffHeaderSize > dataEnd)
+                    {
+                        Logger.LogError($"[CEM] Truncated diff header at {readerPosition}, end {dataEnd}");
+                        break;
+                    }
                     ushort totalSize = *(ushort*)(rawData + readerPosition);
+                    if (totalSize < StateSerializer.DiffHeaderSize)
+                    {
+                        Logger.LogError($"[CEM] Invalid diff record size: {totalSize} at {readerPosition}");
+                        break;
+                    }
                     int endPos = readerPosition + totalSize;
+                    if (endPos > dataEnd || endPos < readerPosition)
+                    {
+                        Logger.LogError($"[CEM] Diff record overruns buffer: size={totalSize} pos={readerPosition} end={dataEnd}");
+                        break;
+                    }
                     readerPosition += sizeof(ushort);
                     ushort entityId = *(ushort*)(rawData + readerPosition);
                     readerPosition += sizeof(ushort);
@@ -1024,7 +1129,7 @@ namespace LiteEntitySystem
                         continue;
                     }
                     
-                    ApplyEntityDelta(entity, rawData, readerPosition, false, false, false);
+                    ApplyEntityDelta(entity, rawData, readerPosition, false, false, false, endPos);
                     readerPosition = endPos;
                 }
             }
@@ -1036,9 +1141,15 @@ namespace LiteEntitySystem
             int fieldsFlagsOffset, 
             bool insideNewRPC,
             bool writeInterpolationData,
-            bool firstSync)
+            bool firstSync,
+            int dataEnd)
         {
             ref var classData = ref entity.ClassData;
+            if (fieldsFlagsOffset < 0 || fieldsFlagsOffset + classData.FieldsFlagsSize > dataEnd)
+            {
+                Logger.LogError($"[CEM] Truncated entity field flags. Entity: {entity}. flagsOffset={fieldsFlagsOffset} flagsSize={classData.FieldsFlagsSize} end={dataEnd}");
+                return;
+            }
             _changedEntities.Add(entity);
             Utils.ResizeOrCreate(ref _syncCalls, _syncCallsCount + classData.FieldsCount);
             int readerPosition = fieldsFlagsOffset + classData.FieldsFlagsSize;
@@ -1053,6 +1164,11 @@ namespace LiteEntitySystem
 
                     if(hasData)
                     {
+                        if (readerPosition + field.IntSize > dataEnd)
+                        {
+                            Logger.LogError($"[CEM] Truncated entity field data. Entity: {entity}. Field: {field.Name}. pos={readerPosition} size={field.IntSize} end={dataEnd}");
+                            return;
+                        }
                         fieldData = rawData + readerPosition;
                     }
                     else
