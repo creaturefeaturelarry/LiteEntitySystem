@@ -49,5 +49,7 @@ namespace LiteEntitySystem.Internal
         public const byte BaselineSync = 3;
         public const byte DiffSyncLast = 4;
         public const byte ClientRequest = 5;
+        // Spawn and construct, sent once. They used to ride inside every unreliable tick until the client finished that tick.
+        public const byte ReliableEvents = 6;
     }
 }

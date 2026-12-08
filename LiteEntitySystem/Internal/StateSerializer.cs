@@ -22,12 +22,20 @@ namespace LiteEntitySystem.Internal
 
         public const int DiffHeaderSize = 4;
         public const int MaxStateSize = 32767; //half of ushort
+        // High bit of the record length. Set when this diff's bitset skips SyncGroup3 fields.
+        public const ushort CompactMask = 0x8000;
+
+        public static int RecordLength(ushort raw) => raw & 0x7FFF;
+
+        public static bool RecordCompact(ushort raw) => (raw & CompactMask) != 0;
         
         private const int TickBetweenFullRefresh = ushort.MaxValue/5;
         
         private EntityFieldInfo[] _fields;
         private int _fieldsCount;
         private int _fieldsFlagsSize;
+        private int _plainFlagsSize;
+        private int _group3Count;
         private EntityFlags _flags;
         private InternalEntity _entity;
         private byte[] _latestEntityData;
@@ -58,6 +66,8 @@ namespace LiteEntitySystem.Internal
             _fields = classData.Fields;
             _fieldsCount = classData.FieldsCount;
             _fieldsFlagsSize = classData.FieldsFlagsSize;
+            _plainFlagsSize = classData.PlainFlagsSize;
+            _group3Count = classData.SyncGroup3Count;
             _fullDataSize = (uint)(HeaderSize + classData.FixedFieldsSize);
             _flags = classData.Flags;
             _latestEntityData = ioBuffer;
@@ -338,50 +348,59 @@ namespace LiteEntitySystem.Internal
             
             //overwrite IsSyncEnabled for each player
             SyncGroup enabledSyncGroups = RefreshSyncGroupsVariable(player);
+            Type traceType = DiffTrace.Enabled ? _entity.GetType() : null;
+            bool compact = false;
 
             fixed (byte* lastEntityData = _latestEntityData) //make diff
             {
                 byte* entityDataAfterHeader = lastEntityData + HeaderSize;
-                
-                // -1 for cycle
-                byte* fields = resultData + startPos + DiffHeaderSize - 1;
-                //put entity id at 2
-                *(ushort*)(resultData + position) = _entity.Id;
-                position += sizeof(ushort) + _fieldsFlagsSize;
-                int positionBeforeDeltaCompression = position;
 
-                //write fields
+                // a standing body never puts a limb field in the diff. the bitset can skip that group.
+                // a full baseline keeps the wide bitset so the first packet still carries every field.
+                if (!includeUnchanged && _group3Count > 0)
+                {
+                    bool wroteGroup3 = false;
+                    for (int i = 0; i < _fieldsCount; i++)
+                    {
+                        if (!FieldInDiff(i, isOwned, compareToTick, enabledSyncGroups, false))
+                            continue;
+                        if ((_fields[i].Flags & SyncFlags.SyncGroup3) != 0)
+                        {
+                            wroteGroup3 = true;
+                            break;
+                        }
+                    }
+                    compact = !wroteGroup3;
+                }
+
+                int flagsSize = compact ? _plainFlagsSize : _fieldsFlagsSize;
+                *(ushort*)(resultData + position) = _entity.Id;
+                position += sizeof(ushort) + flagsSize;
+                int positionBeforeDeltaCompression = position;
+                byte* flagBytes = resultData + startPos + DiffHeaderSize;
+                for (int b = 0; b < flagsSize; b++)
+                    flagBytes[b] = 0;
+
+                int bit = 0;
                 for (int i = 0; i < _fieldsCount; i++)
                 {
-                    if (i % 8 == 0) //reset next byte each 8 bits
-                        *++fields = 0;
-                    
-                    //not actual. a full baseline still writes the current value.
-                    if (!includeUnchanged && Utils.SequenceDiff(_fieldChangeTicks[i].Tick, compareToTick) <= 0)
+                    bool group3 = (_fields[i].Flags & SyncFlags.SyncGroup3) != 0;
+                    if (compact && group3)
+                        continue;
+
+                    if (!FieldInDiff(i, isOwned, compareToTick, enabledSyncGroups, includeUnchanged))
                     {
-                        //Logger.Log($"SkipOld: {field.Name}");
-                        //old data
+                        bit++;
                         continue;
                     }
 
                     ref var field = ref _fields[i];
-                    if (((field.Flags & SyncFlags.OnlyForOwner) != 0 && !isOwned) || 
-                        ((field.Flags & SyncFlags.OnlyForOtherPlayers) != 0 && isOwned))
-                    {
-                        //Logger.Log($"SkipSync: {field.Name}, isOwned: {isOwned}");
-                        continue;
-                    }
-                    
-                    if(!isOwned && SyncGroupUtils.IsSyncVarDisabled(enabledSyncGroups, field.Flags))
-                    {
-                        //IgnoreDiffSyncSettings
-                        continue;
-                    }
-                    
-                    *fields |= (byte)(1 << i % 8);
+                    flagBytes[bit / 8] |= (byte)(1 << (bit % 8));
                     RefMagic.CopyBlock(resultData + position, entityDataAfterHeader + field.FixedOffset, field.Size);
                     position += field.IntSize;
-                    //Logger.Log($"WF {_entity.GetType()} f: {_classData.Fields[i].Name}");
+                    if (traceType != null && !includeUnchanged)
+                        DiffTrace.NoteField(traceType, field.Name, field.IntSize);
+                    bit++;
                 }
 
                 if (position <= positionBeforeDeltaCompression)
@@ -400,7 +419,25 @@ namespace LiteEntitySystem.Internal
                 Logger.LogError($"Entity {_entity.Id}, Class: {_entity.ClassId} state size is more than: {MaxStateSize}");
                 return false;
             }
-            *totalSize = (ushort)resultSize;
+            ushort wireSize = (ushort)resultSize;
+            if (compact)
+                wireSize |= CompactMask;
+            *totalSize = wireSize;
+            if (traceType != null)
+                DiffTrace.Note(traceType, resultSize, includeUnchanged);
+            return true;
+        }
+
+        bool FieldInDiff(int index, bool isOwned, ushort compareToTick, SyncGroup enabledSyncGroups, bool includeUnchanged)
+        {
+            if (!includeUnchanged && Utils.SequenceDiff(_fieldChangeTicks[index].Tick, compareToTick) <= 0)
+                return false;
+            ref var field = ref _fields[index];
+            if (((field.Flags & SyncFlags.OnlyForOwner) != 0 && !isOwned) ||
+                ((field.Flags & SyncFlags.OnlyForOtherPlayers) != 0 && isOwned))
+                return false;
+            if (!isOwned && SyncGroupUtils.IsSyncVarDisabled(enabledSyncGroups, field.Flags))
+                return false;
             return true;
         }
     }

@@ -117,7 +117,8 @@ namespace LiteEntitySystem.Internal
                 if (bytesRead + StateSerializer.DiffHeaderSize > dataEnd)
                     break;
                 int initialReaderPosition = bytesRead;
-                int totalSize = BitConverter.ToUInt16(Data, initialReaderPosition);
+                ushort rawSize = BitConverter.ToUInt16(Data, initialReaderPosition);
+                int totalSize = StateSerializer.RecordLength(rawSize);
                 if (totalSize < StateSerializer.DiffHeaderSize)
                     break;
                 int endPos = bytesRead + totalSize;
@@ -163,7 +164,8 @@ namespace LiteEntitySystem.Internal
                     return;
                 }
                 int initialReaderPosition = bytesRead;
-                int totalSize = BitConverter.ToUInt16(Data, initialReaderPosition);
+                ushort rawSize = BitConverter.ToUInt16(Data, initialReaderPosition);
+                int totalSize = StateSerializer.RecordLength(rawSize);
                 // a zero length record never advances the reader, and the null-entity cache resizes forever.
                 if (totalSize < StateSerializer.DiffHeaderSize)
                 {
@@ -208,21 +210,31 @@ namespace LiteEntitySystem.Internal
                 return;
             
             int entityFieldsOffset = offset + StateSerializer.DiffHeaderSize;
-            if (entityFieldsOffset + classData.FieldsFlagsSize > recordEnd)
+            bool compact = offset + sizeof(ushort) <= Data.Length
+                && StateSerializer.RecordCompact(BitConverter.ToUInt16(Data, offset));
+            int flagsSize = compact ? classData.PlainFlagsSize : classData.FieldsFlagsSize;
+            if (entityFieldsOffset + flagsSize > recordEnd)
             {
-                Logger.LogError($"[CEM] Truncated interpolation field flags. Entity: {entity}. flagsOffset={entityFieldsOffset} flagsSize={classData.FieldsFlagsSize} end={recordEnd}");
+                Logger.LogError($"[CEM] Truncated interpolation field flags. Entity: {entity}. flagsOffset={entityFieldsOffset} flagsSize={flagsSize} end={recordEnd}");
                 return;
             }
-            int stateReaderOffset = entityFieldsOffset + classData.FieldsFlagsSize;
+            int stateReaderOffset = entityFieldsOffset + flagsSize;
             
             //interpolated fields goes first so can skip some checks
             fixed (byte* rawData = Data)
             {
+                int bit = 0;
                 for (int i = 0; i < classData.InterpolatedCount; i++)
                 {
-                    if (!Utils.IsBitSet(Data, entityFieldsOffset, i))
-                        continue;
                     ref var field = ref classData.Fields[i];
+                    if (compact && (field.Flags & SyncFlags.SyncGroup3) != 0)
+                        continue;
+                    if (flagsSize <= 0 || !Utils.IsBitSet(Data, entityFieldsOffset, bit))
+                    {
+                        bit++;
+                        continue;
+                    }
+                    bit++;
                     if (stateReaderOffset + field.IntSize > recordEnd)
                     {
                         Logger.LogError($"[CEM] Truncated interpolation field data. Entity: {entity}. Field: {field.Name}. pos={stateReaderOffset} size={field.IntSize} end={recordEnd}");
@@ -249,7 +261,7 @@ namespace LiteEntitySystem.Internal
                 int recordEnd = dataEnd;
                 if (Data != null && offset >= 0 && offset + sizeof(ushort) <= Data.Length)
                 {
-                    int totalSize = BitConverter.ToUInt16(Data, offset);
+                    int totalSize = StateSerializer.RecordLength(BitConverter.ToUInt16(Data, offset));
                     if (totalSize >= StateSerializer.DiffHeaderSize)
                     {
                         int endPos = offset + totalSize;
@@ -399,6 +411,20 @@ namespace LiteEntitySystem.Internal
             Size = 0;
             _partMtu = 0;
             _nullEntitiesCount = 0;
+        }
+
+        public void ExecuteRpcPacket(ReadOnlySpan<byte> rpcPayload)
+        {
+            if (rpcPayload.Length <= 0)
+                return;
+            Utils.ResizeOrCreate(ref Data, rpcPayload.Length);
+            rpcPayload.CopyTo(Data);
+            Size = rpcPayload.Length;
+            _dataOffset = rpcPayload.Length;
+            _dataSize = 0;
+            _nullEntitiesCount = 0;
+            PreloadRPCs(rpcPayload.Length);
+            ExecuteRpcs(0, RPCExecuteMode.FirstSync);
         }
 
         private unsafe void PreloadRPCs(int rpcsSize)

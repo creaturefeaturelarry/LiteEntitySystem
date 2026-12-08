@@ -59,6 +59,8 @@ namespace LiteEntitySystem.Internal
         public readonly bool IsSingleton;
         public readonly int FieldsCount;
         public readonly int FieldsFlagsSize;
+        public readonly int SyncGroup3Count;
+        public readonly int PlainFlagsSize;
         public readonly int FixedFieldsSize;
         public readonly int PredictedSize;
         public readonly EntityFieldInfo[] Fields;
@@ -324,6 +326,15 @@ namespace LiteEntitySystem.Internal
             SyncableFieldsCustomRollback = syncableFieldsWithCustomRollback.ToArray();
             FieldsCount = Fields.Length;
             FieldsFlagsSize = (FieldsCount-1) / 8 + 1;
+            int group3 = 0;
+            for (int i = 0; i < Fields.Length; i++)
+            {
+                if ((Fields[i].Flags & SyncFlags.SyncGroup3) != 0)
+                    group3++;
+            }
+            SyncGroup3Count = group3;
+            int plain = FieldsCount - group3;
+            PlainFlagsSize = plain <= 0 ? 0 : (plain - 1) / 8 + 1;
             LagCompensatedFields = lagCompensatedFields.ToArray();
             LagCompensatedCount = LagCompensatedFields.Length;
 

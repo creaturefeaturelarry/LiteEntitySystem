@@ -290,6 +290,7 @@ namespace LiteEntitySystem
             RegisterBasicFieldType(new ValueTypeProcessor<bool>());
             RegisterBasicFieldType(new ValueTypeProcessor<EntitySharedReference>());
             RegisterFieldType<FloatAngle>(FloatAngle.Lerp);
+            RegisterFieldType<ByteAngle>(ByteAngle.Lerp);
         }
 
         protected void SetTickrate(byte tickrate)

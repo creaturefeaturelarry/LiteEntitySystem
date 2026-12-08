@@ -62,6 +62,7 @@ namespace LiteEntitySystem
         private readonly List<NetPlayer> _firstBaselineRequestedPlayers = new();
         private readonly Queue<List<(NetPlayer, RemoteCallPacket)>> _tempRpcListPool = new();
         private readonly List<(NetPlayer, RemoteCallPacket)> _constructRpcsToRefresh = new();
+        private readonly List<RemoteCallPacket> _rpcKeep = new();
 
         private int _maxDataSize;
         
@@ -758,6 +759,8 @@ namespace LiteEntitySystem
             }
 
             //make packets
+            // one baseline per tick. everyone else stays queued and gets a later tick.
+            bool sentBaseline = false;
             fixed (byte* packetBuffer = _packetBuffer, compressionBuffer = _compressionBuffer)
             // ReSharper disable once BadChildStatementIndent
             for (int pidx = 0; pidx < playersCount; pidx++)
@@ -769,6 +772,9 @@ namespace LiteEntitySystem
                 //if player need baseline state - send it reliably
                 if (player.State == NetPlayerState.RequestBaseline)
                 {
+                    if (sentBaseline)
+                        continue;
+                    sentBaseline = true;
                     int originalLength = 0;
 
                     foreach (var rpcNode in player.PendingRPCs)
@@ -839,32 +845,20 @@ namespace LiteEntitySystem
                     continue;
                 }
                 
+                // Calls are not part of the unreliable tick. A tick only counts as received when every
+                // piece arrives, and these calls were copied onto every later tick until that happened.
+                FlushPendingRpcs(player, packetBuffer);
+                if (player.State == NetPlayerState.RequestBaseline)
+                    continue;
+
                 //Partial diff sync
                 var header = (DiffPartHeader*)packetBuffer;
                 header->UserHeader = HeaderByte;
                 header->Part = 0;
                 header->Tick = _tick;
-                
+
                 int writePosition = sizeof(DiffPartHeader);
                 ushort maxPartSize = (ushort)(player.Peer.GetMaxUnreliablePacketSize() - sizeof(LastPartData));
-                
-                foreach (var rpcNode in player.PendingRPCs)
-                {
-                    if(!ShouldSendRPC(rpcNode, player, false))
-                        continue;
-                    
-                    //use another approach to sum size because writePosition can be edited by CheckOverflow
-                    //!!!
-                    rpcSize += rpcNode.WriteTo(packetBuffer, ref writePosition, ref prevRpcHeader);
-                    CheckOverflowAndSend(player, header, packetBuffer, ref writePosition, maxPartSize);
-                    if(player.State == NetPlayerState.RequestBaseline)
-                        break;
-                    //Logger.Log($"[Sever] T: {Tick}, SendRPC Tick: {rpcNode.Header.Tick}, Id: {rpcNode.Header.Id}, EntityId: {rpcNode.Header.EntityId}, ByteCount: {rpcNode.Header.ByteCount}");
-                }
-                
-                //Logger.Log($"pendingRPCS: {_pendingRpcs.Count}, size: {rpcSize}");
-                if(player.State == NetPlayerState.RequestBaseline)
-                    continue;
                 
                 foreach (var entity in _changedEntities)
                 {
@@ -958,6 +952,51 @@ namespace LiteEntitySystem
                 }
             }
             
+            // One reliable packet per batch. Steam retransmits a lost call. The next tick does not.
+            void FlushPendingRpcs(NetPlayer player, byte* packetBuffer)
+            {
+                int pendingCount = player.PendingRPCs.Count;
+                if (pendingCount == 0)
+                    return;
+
+                const int ReliableRpcBudget = 48 * 1024;
+                _rpcKeep.Clear();
+                int pos = 2;
+                var prevHeader = new RPCHeader();
+                packetBuffer[0] = HeaderByte;
+                packetBuffer[1] = InternalPackets.ReliableEvents;
+
+                for (int i = 0; i < pendingCount; i++)
+                {
+                    RemoteCallPacket rpc = player.PendingRPCs.Dequeue();
+                    if (!ShouldSendRPC(rpc, player, false))
+                    {
+                        _rpcKeep.Add(rpc);
+                        continue;
+                    }
+
+                    if (pos > 2 && pos + rpc.TotalSize > ReliableRpcBudget)
+                    {
+                        player.Peer.SendReliableOrdered(new ReadOnlySpan<byte>(packetBuffer, pos));
+                        prevHeader = new RPCHeader();
+                        pos = 2;
+                    }
+
+                    rpc.WriteTo(packetBuffer, ref pos, ref prevHeader);
+                    player.PendingRPCSize -= rpc.TotalSize;
+                    rpc.RefCount--;
+                    if (rpc.RefCount == 0)
+                        _rpcPool.Enqueue(rpc);
+                }
+
+                if (pos > 2)
+                    player.Peer.SendReliableOrdered(new ReadOnlySpan<byte>(packetBuffer, pos));
+
+                for (int i = 0; i < _rpcKeep.Count; i++)
+                    player.PendingRPCs.Enqueue(_rpcKeep[i]);
+                _rpcKeep.Clear();
+            }
+
             bool ShouldSendRPC(RemoteCallPacket rpcNode, NetPlayer player, bool isBaseline)
             {  
                 ref var stateSerializer = ref _stateSerializers[rpcNode.Header.EntityId];

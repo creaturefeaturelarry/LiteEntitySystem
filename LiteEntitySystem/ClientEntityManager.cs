@@ -142,6 +142,7 @@ namespace LiteEntitySystem
         private ServerSendRate _serverSendRate;
         private ServerStateData _stateA;
         private ServerStateData _stateB;
+        private ServerStateData _eventState;
         private float _remoteInterpolationTotalTime;
         private float _remoteInterpolationTimer;
         private float _remoteLerpFactor;
@@ -334,6 +335,19 @@ namespace LiteEntitySystem
         {
             if (inData[0] != HeaderByte)
                 return DeserializeResult.HeaderCheckFailed;
+            if (inData[1] == InternalPackets.ReliableEvents)
+            {
+                if (inData.Length < 2)
+                    return DeserializeResult.Error;
+                fixed (byte* rawData = inData)
+                {
+                    if (_eventState == null)
+                        _eventState = new ServerStateData(this);
+                    _eventState.ExecuteRpcPacket(new ReadOnlySpan<byte>(rawData + 2, inData.Length - 2));
+                    ExecuteSyncCalls(_eventState);
+                }
+                return DeserializeResult.Done;
+            }
             fixed (byte* rawData = inData)
             {
                 if (inData[1] == InternalPackets.BaselineSync)
@@ -1105,7 +1119,8 @@ namespace LiteEntitySystem
                         Logger.LogError($"[CEM] Truncated diff header at {readerPosition}, end {dataEnd}");
                         break;
                     }
-                    ushort totalSize = *(ushort*)(rawData + readerPosition);
+                    ushort rawSize = *(ushort*)(rawData + readerPosition);
+                    int totalSize = StateSerializer.RecordLength(rawSize);
                     if (totalSize < StateSerializer.DiffHeaderSize)
                     {
                         Logger.LogError($"[CEM] Invalid diff record size: {totalSize} at {readerPosition}");
@@ -1129,7 +1144,7 @@ namespace LiteEntitySystem
                         continue;
                     }
                     
-                    ApplyEntityDelta(entity, rawData, readerPosition, false, false, false, endPos);
+                    ApplyEntityDelta(entity, rawData, readerPosition, false, false, false, endPos, StateSerializer.RecordCompact(rawSize));
                     readerPosition = endPos;
                 }
             }
@@ -1142,24 +1157,30 @@ namespace LiteEntitySystem
             bool insideNewRPC,
             bool writeInterpolationData,
             bool firstSync,
-            int dataEnd)
+            int dataEnd,
+            bool compact = false)
         {
             ref var classData = ref entity.ClassData;
-            if (fieldsFlagsOffset < 0 || fieldsFlagsOffset + classData.FieldsFlagsSize > dataEnd)
+            int flagsSize = compact ? classData.PlainFlagsSize : classData.FieldsFlagsSize;
+            if (fieldsFlagsOffset < 0 || fieldsFlagsOffset + flagsSize > dataEnd)
             {
-                Logger.LogError($"[CEM] Truncated entity field flags. Entity: {entity}. flagsOffset={fieldsFlagsOffset} flagsSize={classData.FieldsFlagsSize} end={dataEnd}");
+                Logger.LogError($"[CEM] Truncated entity field flags. Entity: {entity}. flagsOffset={fieldsFlagsOffset} flagsSize={flagsSize} end={dataEnd}");
                 return;
             }
             _changedEntities.Add(entity);
             Utils.ResizeOrCreate(ref _syncCalls, _syncCallsCount + classData.FieldsCount);
-            int readerPosition = fieldsFlagsOffset + classData.FieldsFlagsSize;
+            int readerPosition = fieldsFlagsOffset + flagsSize;
             
             fixed (byte* predictedData = classData.GetLastServerData(entity), zeroFieldData = _zeroFieldBuffer)
             {
+                int bit = 0;
                 for (int i = 0; i < classData.FieldsCount; i++)
                 {
                     ref var field = ref classData.Fields[i];
-                    bool hasData = Utils.IsBitSet(rawData + fieldsFlagsOffset, i);        
+                    if (compact && (field.Flags & SyncFlags.SyncGroup3) != 0)
+                        continue;
+                    bool hasData = flagsSize > 0 && Utils.IsBitSet(rawData + fieldsFlagsOffset, bit);
+                    bit++;        
                     byte* fieldData;
 
                     if(hasData)
